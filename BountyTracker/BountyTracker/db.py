@@ -1,8 +1,11 @@
 import sqlite3
 from collections import defaultdict
+from requests.exceptions import RequestException, HTTPError
 import os
 import osu
 import datetime
+from tabulate import tabulate
+import display_table
 from dotenv import find_dotenv, load_dotenv
 
 class ScoreFilter:
@@ -23,11 +26,13 @@ class ScoreFilter:
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS filters (
                     beatmap_id INTEGER NOT NULL,
+                    beatmap TEXT NOT NULL,
                     hd_pref INTEGER NOT NULL CHECK(hd_pref = 0 OR hd_pref = 1),
                     normed_mods INTEGER NOT NULL CHECK (normed_mods >= 0 AND normed_mods < (1 << 31)),
                     opens_at TEXT NOT NULL,
                     closes_at TEXT NOT NULL,
                     points INT NOT NULL,
+                    pool_order INT NOT NULL,
 
                     CHECK (opens_at < closes_at),
                     CHECK (hd_pref = 0 OR (normed_mods & (1 << 3)) != 0),
@@ -35,14 +40,16 @@ class ScoreFilter:
                 );
             """)
 
+            cur.execute("""CREATE INDEX IF NOT EXISTS display_order ON filters (points ASC, pool_order)""")
+
     def norm_mods(self, mods:int, hd_pref:bool):
         if hd_pref:
             return mods | ScoreFilter.hd_mask
         else:
             return mods
     
-    def create_bounty(self, beatmap_id:int, hd_pref:bool, mods:int, 
-                    start_time:datetime.datetime, end_time:datetime.datetime, points:int) -> bool:
+    def create_bounty(self, beatmap_id:int, beatmap:str, hd_pref:bool, mods:int, 
+                    start_time:datetime.datetime, end_time:datetime.datetime, points:int, pool_order:int) -> bool:
 
         try:
             normed_mods = self.norm_mods(mods, hd_pref)
@@ -52,32 +59,43 @@ class ScoreFilter:
                 cur.execute("""
                     INSERT INTO filters (
                         beatmap_id,
+                        beatmap,
                         hd_pref,
                         normed_mods,
                         opens_at,
                         closes_at,
-                        points
+                        points,
+                        pool_order
                     )
-                    VALUES (?,?,?,?,?,?);
-                """, (beatmap_id, hd_pref, normed_mods, start_time, end_time,points))
+                    VALUES (?,?,?,?,?,?,?,?);
+                """, (beatmap_id, beatmap, hd_pref, normed_mods, start_time, end_time, points, pool_order))
                 
                 print(f"Sucessfully added bounty {beatmap_id}")
+                ## make sure that beatmap meta_data is also added, currently decoupled
                 return True
 
         except sqlite3.IntegrityError as error:
             print(f"Could not add bounty: {error}")
             return False
 
-    def remove_bounty(self, beatmap_id) -> bool:
-        try:            
+    def remove_bounty(self, beatmap_id: int) -> bool:
+        try:
             with sqlite3.connect(self.db_name) as connection:
                 cur = connection.cursor()
-                cur.execute("""DELETE FROM filters WHERE beatmap_id = ?;""", (beatmap_id,))
-                print(f'Successfully removed beatmap {beatmap_id}')
+
+                cur.execute("""
+                    DELETE FROM filters WHERE beatmap_id = ?;
+                """, (beatmap_id,))
+
+                if cur.rowcount == 0:
+                    print(f"No bounty found for beatmap {beatmap_id}")
+                    return False
+
+                print(f"Successfully removed beatmap {beatmap_id}")
                 return True
 
-        except sqlite3.IntegrityError as error:
-            print(f"Could not remove bounty for beatmap {beatmap_id}: {error}")
+        except sqlite3.Error as error:
+            print(f"Could not remove bounty: {error}")
             return False
 
 
@@ -92,76 +110,77 @@ class ScoreFilter:
         except sqlite3.IntegrityError as error:
             print(f"Could not clear all filters: {error}")
             return False
-
+    
     def get_bounties(self):
-        try:            
+        try:
             with sqlite3.connect(self.db_name) as connection:
-                cur = connection.cursor()
-                res = cur.execute("""SELECT beatmap_id FROM filters""").fetchall()
-                return set(res)
+                return connection.execute("""
+                    SELECT * FROM filters
+                    ORDER BY points ASC, pool_order ASC;
+                """).fetchall()
 
-        except sqlite3.IntegrityError as error:
+        except sqlite3.Error as error:
             print(f"Could not get a list of bounties: {error}")
             return False
 
 
-    def check_score(self, score_object: osu.objects.SoloScore, submission_time:datetime.datetime) -> bool:
+    def check_score(self, score_object: osu.objects.SoloScore, submission_time:datetime.datetime) -> str:
         if score_object.legacy_score_id is None:
             print("Lazer scores are not allowed, returning False")
-            return False
+            return "lazer"
 
         if score_object.beatmap_id is None:
             print("Score object has no beatmap_id, returning False")
-            return False
+            return "beatmap_error"
 
         if not score_object.passed:
             print("Player did not pass in this submission, returning False")
-            return False
+            return "not_passed"
     
         beatmap_id = score_object.beatmap_id
         mods = [mod.mod.value for mod in score_object.mods if mod.mod.value != "CL"]
 
         # if empty list, need to convert to no mod int value AKA 0
-        mods_int = osu.enums.Mods.parse_any_list(mods) if mods else 0
+        try:
+            mods_int = int(osu.enums.Mods.parse_any_list(mods)) if mods else 0
 
-        print(mods_int)
-        print(mods)
+        except (KeyError, ValueError, TypeError, IndexError):
+            print(f"Unsupported mods: {mods}")
+            return "mods_error"
 
         with sqlite3.connect(self.db_name) as connection:
             cur = connection.cursor()
             res = cur.execute("""SELECT 1 FROM filters WHERE beatmap_id = ?""",(beatmap_id,)).fetchone()
 
             if res is not None:
-                print("we have a beatmap! check to see if submission time + mods allow this to be added!")
                 conditions = cur.execute("""SELECT normed_mods, hd_pref, opens_at, closes_at FROM filters WHERE beatmap_id = ?""",(beatmap_id,)).fetchall()[0]
-                print(conditions)
 
                 submission_normed_mods = self.norm_mods(mods_int, conditions[1])
 
                 condition_normed_mods, opens_at, closes_at = conditions[0], conditions[2], conditions[3]
+                now = datetime.datetime.now(datetime.timezone.utc)
                 opens_at = datetime.datetime.fromisoformat(opens_at)
                 closes_at = datetime.datetime.fromisoformat(closes_at)
 
-                if (opens_at > submission_time or closes_at < submission_time):
+                if (opens_at > submission_time):
                     print(f"submission was outside the possible submission times: Opens at {opens_at}. Closes at {closes_at}. Submission time was {submission_time}")
-                    return False
+                    return "pre_comp_submission"
+
+                if (now > closes_at):
+                    print("attempted to submit a map outside of the competition deadline")
+                    return "comp_over"
 
                 if condition_normed_mods != submission_normed_mods:
                     print(f"mods were different from the requirement: requies, {condition_normed_mods}, recieved {submission_normed_mods}")
-                    return False
+                    return "incorrect_mods"
 
                 print("Score is valid! Returning True")
-                return True
+                return "valid"
                 
             else:
                 print("No bounty with that beatmap_id, returning False")
-                return False
-
-
-        ## assuming submission_time is in utc-0 format
+                return "wrong_map"
         
-
-
 
 class UserDB:
     def __init__(self, db_name, osu_client: osu.Client, autofill=True):
@@ -179,17 +198,6 @@ class UserDB:
                     team TEXT NOT NULL
                 );
             """)
-    
-    def __str__(self):
-            with sqlite3.connect(self.db_name) as connection:
-                cur = connection.cursor()
-                results = cur.execute("SELECT * FROM users;")
-
-                return_str = ""
-                for row in results.fetchall():
-                    return_str += f"discord_id: {row[0]}, osu_id: {row[1]}, osu_username: {row[2]}, team: {row[3]}\n"
-
-                return return_str
         
     def add_user(self, discord_id:str, osu_id:str, team="teamless"):
         try:            
@@ -199,34 +207,67 @@ class UserDB:
 
         except ValueError as error:
             print(f" {error}: Invalid inputs for Discord ID, osu! ID, or Team. User could not be added, please try again.")
-            return False
+            return "invalid_input"
+
+        try:
+            user = self.client.get_user(o_id)
+
+            if user.is_restricted:
+                return "restricted"
+
+            osu_username = user.username
+
+        except HTTPError as error:
+            ## To prevent calling a non-existant attribute
+            if error.response is not None:
+                if error.response.status_code == 404:
+                    return "not_found"
+
+            print(f"osu! API error: {error}")
+            return "api_error"
+
+        except RequestException as error:
+            print(f"osu! connection error: {error}")
+            return "api_error"
 
         try:
             with sqlite3.connect(self.db_name) as connection:
                 cur = connection.cursor()
 
-
-                osu_username = self.client.get_user(o_id).username
-
-                cur.execute(
-                """
-                INSERT INTO users (discord_id, osu_id, osu_username, team)
-                VALUES(?, ?, ?, ?);
+                cur.execute("""
+                    INSERT INTO users (
+                        discord_id, osu_id, osu_username, team
+                    )
+                    VALUES (?, ?, ?, ?);
                 """, (d_id, o_id, osu_username, team))
 
-                return True
-                
+                return "success"
 
         except sqlite3.IntegrityError as error:
                 print(f"Could not add user: {error}")
-                return False
-    
+                return "already_linked"
+
+        except sqlite3.Error as error:
+                print(f"Database error: {error}")
+                return "internal_failed"
+
+    def __str__(self):
+        with sqlite3.connect(self.db_name) as connection:
+            cur = connection.cursor()
+            results = cur.execute("SELECT * FROM users;")
+
+            return_str = ""
+            for row in results.fetchall():
+                return_str += f"discord_id: {row[0]}, osu_id: {row[1]}, osu_username: {row[2]}, team: {row[3]}\n"
+
+            return return_str
+            
     def delete_table(self):
         with sqlite3.connect(self.db_name) as connection:
             cur = connection.cursor()
             cur.execute("DROP TABLE IF EXISTS users;")
 
-    def clear_records(self):
+    def clear_user_records(self):
         try:
             with sqlite3.connect(self.db_name) as connection:
                 cur = connection.cursor()
@@ -236,22 +277,38 @@ class UserDB:
         except sqlite3.InternalError as error:
             print(f"Could not clear user database: {error}")
             return False
+
+    def get_total_playeres(self):
+        try:
+            with sqlite3.connect(self.db_name) as connection:
+                cur = connection.cursor()
+                return cur.execute("""SELECT COUNT(*) FROM users""").fetchone()[0]
+
+        except sqlite3.InternalError as error:
+            print(f"Could not get total users: {error}")
+            return False
+                
+
     
     def get_osu_id(self, discord_id):
-        with sqlite3.connect(self.db_name) as connection:
+        try:
+            with sqlite3.connect(self.db_name) as connection:
+                cur = connection.cursor()
+                res = cur.execute(
+                    "SELECT osu_id FROM users WHERE discord_id = ?;",
+                    (int(discord_id),)
+                )
 
-            cur = connection.cursor()
-            res = cur.execute(
-                "SELECT osu_id FROM users WHERE discord_id = ?;",
-                (int(discord_id),)
-            )
+                row = res.fetchone()
 
-            row = res.fetchone()
+                if row is None:
+                    return None
 
-            if row is None:
-                return None
-
-            return row[0]
+                return row[0]
+            
+        except sqlite3.InternalError as error:
+            print(f"Could not get osu_id from discord_id: {error}")
+            return "internal_error"
 
 class OsuScoreDB:
     def __init__(self, db_name, osu_client: osu.Client, autofill=True, max_counting_scores=100):
@@ -280,7 +337,7 @@ class OsuScoreDB:
                     score INTEGER NOT NULL,
                     pp REAL NOT NULL,
                     accuracy REAL NOT NULL,
-                    mods TEXT NOT NULL,
+                    mods INTEGER NOT NULL,
                     miss_count INT NOT NULL,
                     
                     counting INTEGER NOT NULL CHECK(counting = 0 OR counting = 1) DEFAULT 0,
@@ -413,7 +470,7 @@ class OsuScoreDB:
                     f"submitted at: {row[12]}"
                     f"counting: {row[10]}\n"
                 )
-                return return_str
+            return return_str
 
     def clear_records(self):
         try:
@@ -513,8 +570,9 @@ class OsuScoreDB:
             print(f"Could not add beatmap metadata: {error}")
             return False
             
-    def get_beatmamp_display_name(self, beatmap_id:int) -> str:
+    def get_beatmap_display_name(self, beatmap_id:int) -> str:
         try: 
+            self.add_beatmap_to_beatmap_metadata(beatmap_id=beatmap_id)
             with sqlite3.connect(self.db_name) as connection:
                 cur = connection.cursor()
 
@@ -569,32 +627,49 @@ class OsuScoreDB:
     def add_score(self, score_object: osu.objects.SoloScore):
         if score_object.beatmap_id is None:
             print("Could not add score: score has no beatmap_id.")
-            return False
+            return "invalid"
         elif score_object.pp is None:
             print("Could not add score: score has no pp value.")
-            return False
+            return "invalid"
         else:
             if self.score_exists_in_db(score_object.id):
                 print("Score already submitted")
-                return False
+                return "already submitted"
                 
             if not self.add_beatmap_to_beatmap_metadata(score_object.beatmap_id):
                 print("Failed to add beatmap metadata")
-                return False
+                return "internal"
 
         username = score_object.user.username
-        beatmap_name = self.get_beatmamp_display_name(score_object.beatmap_id)
+        beatmap_name = self.get_beatmap_display_name(score_object.beatmap_id)
         beatmap_max_combo = self.get_beatmap_max_combo(score_object.beatmap_id)
 
         miss_count = score_object.statistics.miss if score_object.statistics.miss is not None else 0
         submitted_at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds")
+
+        mods = [mod.mod.value for mod in score_object.mods if mod.mod.value != "CL"]
+        # if empty list, need to convert to no mod int value AKA 0
+        try:
+            mods_int = int(osu.enums.Mods.parse_any_list(mods)) if mods else 0
+            
+        except (KeyError, ValueError, TypeError, IndexError):
+            print(f"Unsupported mods: {mods}")
+            return False
 
         try:
             with sqlite3.connect(self.db_name) as connection:
                 connection.execute("PRAGMA foreign_keys = ON;")
                 cur = connection.cursor()
 
-                team = cur.execute("""SELECT team FROM users WHERE osu_id = ?""", (score_object.user_id,)) .fetchone()[0]
+                team_row = cur.execute("""
+                        SELECT team FROM users WHERE osu_id = ?
+                    """, (score_object.user_id,)).fetchone()
+
+                if team_row is None:
+                    print("User is not registered")
+                    return "invalid"
+
+                team = team_row[0]
                 
                 res = cur.execute("""
                     INSERT INTO scores (
@@ -639,7 +714,7 @@ class OsuScoreDB:
                     beatmap_name,
                     score_object.max_combo,
                     beatmap_max_combo,
-                    str(score_object.mods),
+                    mods_int,
                     score_object.total_score,
                     score_object.pp,
                     score_object.accuracy,
@@ -653,7 +728,7 @@ class OsuScoreDB:
 
                 if res is None:
                     print("added score was not better")
-                    return False
+                    return "already submitted"
                 else:
                     previous_map_score = cur.execute(
                         """
@@ -671,14 +746,14 @@ class OsuScoreDB:
 
                     score_counted = self.update_counting_on_beatmap(cur, score_object.beatmap_id, score_object.id, score_object.user_id)
                     
-                    return True
+                    return "success"
 
         except sqlite3.IntegrityError as error:
             print(f"Could not add score: {error}")
-            return False
+            return "internal_failed"
             
     def get_recent_score(self, user_id:int, pos=0):
-        return self.client.get_user_scores(user_id, osu.UserScoreType.RECENT, include_fails=False, limit=1 + pos)
+        return self.client.get_user_scores(user_id, osu.UserScoreType.RECENT, include_fails=True, limit=1 + pos, mode="osu")
     
     def get_top_score_on_beatmap(self, beatmap_id:int) -> tuple[str, float, int]:
         with sqlite3.connect(self.db_name) as connection:
@@ -697,7 +772,6 @@ class OsuScoreDB:
             
             # print(f"The current best score on {beatmap_id} is {res[0]}'s score worth {res[1]}pp!")
             return(res)
-    
     
     def calculate_leaderboard_pp(
         self,
@@ -938,31 +1012,6 @@ class OsuScoreDB:
 
         return True
 
-    def pretty_print(self):
-        print("\n==============================")
-        print("PRINTING ALL VALUES IN DATABASE")
-        print("==============================")
-
-        with sqlite3.connect(self.db_name) as connection:
-            cur = connection.cursor()
-
-            print("\n--- SAVED SCORES ---")
-            score_lb = cur.execute("SELECT * FROM scores ORDER BY pp DESC;")
-            score_columns = [description[0] for description in score_lb.description]
-
-            score_rows = score_lb.fetchall()
-
-            if len(score_rows) == 0:
-                print("No saved scores.")
-            else:
-                for i, row in enumerate(score_rows, start=1):
-                    if i > 10: break
-                    print(f"\nScore #{i}")
-                    print("-" * 20)
-
-                    for column_name, value in zip(score_columns, row):
-                        print(f"{column_name}: {value}")
-
 class BountyTracker(OsuScoreDB):
     def __init__(self, db_name, osu_client: osu.Client, filter: ScoreFilter):
         self.osu_client = osu_client
@@ -971,42 +1020,155 @@ class BountyTracker(OsuScoreDB):
 
         OsuScoreDB.__init__(self, self.db_name, self.osu_client, True, max_counting_scores=1000)
 
-    def submit_score(self, score_object: osu.objects.SoloScore):
-        if self.filter.check_score(score_object,datetime.datetime.now((datetime.timezone.utc))):
-            # set for all scores to 0 (makes sure unranked maps can be submitted for bounty)
-            with sqlite3.connect(self.db_name) as connection:
-                cur = connection.cursor()
-                res = cur.execute("""SELECT points FROM filters WHERE beatmap_id = ?""",(score_object.beatmap_id,)).fetchone()[0]
-                print(res)
-            score_object.pp = res
+    def submit_score(self, score_object: osu.objects.SoloScore) -> str:
+        status = self.filter.check_score(
+            score_object,
+            score_object.ended_at
+        )
 
-            res = super().add_score(score_object)
-            if res == True:
-                print("player has collected a bounty")
-            else:
-                print("player has already collected this bounty")
-            
+        if status != "valid":
+            return status
+
+        with sqlite3.connect(self.db_name) as connection:
+            cur = connection.cursor()
+
+            res = cur.execute("""
+                SELECT points FROM filters WHERE beatmap_id = ?
+            """, (score_object.beatmap_id,)).fetchone()
+
+            if res is None:
+                return "points_failed"
+
+            score_object.pp = res[0]
+
+        res = super().add_score(score_object)
+
+        if res == "success":
+            print("Player has collected a bounty")
+            return "success"
+
+        elif res == "already submitted":
+            print("Player has already collected this bounty")
+            return "already"
+
         else:
-            print("score was not valid for collecting the bounty")
+            print("Internal issue encountered")
+            return "adding_internal_failed"
+
+    def get_total_bounties(self):
+        with sqlite3.connect(self.db_name) as connection:
+                cur = connection.cursor()
+                return cur.execute("""SELECT COUNT(*) FROM filters""").fetchone()[0]
+
+    def get_total_points(self):
+        with sqlite3.connect(self.db_name) as connection:
+            cur = connection.cursor()
+            return cur.execute("""SELECT SUM(points) FROM filters""").fetchone()[0]
+
+
+    def get_user_total_points(self,osu_id):
+        with sqlite3.connect(self.db_name) as connection:
+            cur = connection.cursor()
+            return cur.execute("""SELECT CAST(SUM(scores.pp) AS INT) FROM scores WHERE user_id = ?""",(osu_id,)).fetchone()[0]
+
+    def get_user_total_passes(self,osu_id):
+        with sqlite3.connect(self.db_name) as connection:
+            cur = connection.cursor()
+            return cur.execute("""SELECT COUNT(*) FROM scores WHERE user_id = ?""",(osu_id,)).fetchone()[0]
 
 
     def calculate_player_leaderboard(self):
         with sqlite3.connect(self.db_name) as connection:
             cur = connection.cursor()
-            res = cur.execute("""SELECT username, COUNT(user_id), SUM(pp) FROM scores""").fetchall()
-            print(res)
+
+            # left join to include users who have no scores on the display
+            return cur.execute("""
+                SELECT
+                    users.osu_username,
+                    CAST(COUNT(scores.score_id) AS TEXT),
+                    COALESCE(CAST(SUM(scores.pp) AS INTEGER), 0) AS points
+                FROM users
+                LEFT JOIN scores
+                    ON users.osu_id = scores.user_id
+                GROUP BY users.osu_id
+                ORDER BY points DESC, users.osu_username ASC;
+            """).fetchall()
 
     def show_user_stats(self, user_id):
         with sqlite3.connect(self.db_name) as connection:
             cur = connection.cursor()
-            user_passes = cur.execute("""SELECT beatmap_id FROM scores WHERE user_id = ?""",(user_id,)).fetchall()
-            filter_maps = self.filter.get_bounties()
-            print(filter_maps)
-            print(user_passes)
-        
 
+            rows = cur.execute("""
+                SELECT
+                    filters.beatmap_id,
+                    filters.beatmap,
+                    scores.score_id IS NOT NULL AS passed,
+                    scores.score,
+                    scores.accuracy,
+                    (scores.play_max_combo || '/' || scores.beatmap_max_combo) AS combo,
+                    scores.miss_count,
+                    scores.submitted_at,
+                    scores.mods,
+                    scores.pp
 
+                FROM filters
+                LEFT JOIN scores
+                    ON filters.beatmap_id = scores.beatmap_id
+                    AND scores.user_id = ?
+                ORDER BY filters.points ASC, filters.pool_order ASC;
+            """, (user_id,)).fetchall()
 
+            return {
+                beatmap_id: {
+                    "beatmap": beatmap,
+                    "passed": bool(passed),
+                    "points" : pp
+                }
+                for (
+                    beatmap_id,
+                    beatmap,
+                    passed,
+                    score,
+                    accuracy,
+                    combo,
+                    miss_count,
+                    submitted_at,
+                    mods,
+                    pp
+                ) in rows
+            }
+
+    def show_beatmap_stats(self, beatmap_id: int):
+        with sqlite3.connect(self.db_name) as connection:
+            cur = connection.cursor()
+
+            res = cur.execute("""
+                SELECT 1 FROM filters
+                WHERE beatmap_id = ?;
+            """, (beatmap_id,)).fetchone()
+
+            if res is None:
+                print("There were no bounties with this beatmap_id")
+                return None
+
+            return cur.execute("""
+                SELECT 
+                beatmap,
+                beatmap_id,
+                username, 
+                accuracy,
+                miss_count,
+                submitted_at,
+                mods
+                FROM scores
+                WHERE beatmap_id = ?
+                ORDER BY submitted_at ASC;
+            """, (beatmap_id,)).fetchall()
+
+    def get_beatmap_num_passes(self, beatmap_id:int):
+        with sqlite3.connect(self.db_name) as connection:
+            cur = connection.cursor()
+            return cur.execute("""SELECT COUNT(*) FROM scores WHERE beatmap_id = ?""",(beatmap_id,)).fetchone()[0]
 
 if __name__ == "__main__":
     dotenv_path = find_dotenv()
@@ -1027,12 +1189,12 @@ if __name__ == "__main__":
 
     dt = 1 << 6
     starts_at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds")
-    closes_at = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=5)).isoformat(timespec="microseconds")
+    closes_at = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=1)).isoformat(timespec="microseconds")
 
-
-    sfdb.create_bounty(651744, True, dt, starts_at, closes_at, 3)
+    sfdb.create_bounty(651744, bt.get_beatmap_display_name(651744), True, dt, starts_at, closes_at, 3,1)
     sfdb.remove_bounty(651744)
-    sfdb.create_bounty(651744, True, dt, starts_at, closes_at, 3)
+    sfdb.create_bounty(651744, bt.get_beatmap_display_name(651744), True, dt, starts_at, closes_at, 3,1)
+    sfdb.create_bounty(988793, bt.get_beatmap_display_name(988793), True, dt, starts_at, closes_at, 2,1)
 
     osu_id = 11955716
 
@@ -1045,13 +1207,21 @@ if __name__ == "__main__":
 
     print(top_scores[1])
     sub_time = datetime.datetime.now(datetime.timezone.utc)
-    udb.add_user("1", str(osu_id))
 
     sfdb.check_score(top_scores[1],sub_time)
     bt.submit_score(top_scores[1])
     res = bt.calculate_player_leaderboard()
-    print(res)
-    bt.show_user_stats(osu_id)
+    test_dt = display_table.DisplayTable('Bounty Leaderboard', ['Player','Num of Passes','Total Points'],res,10)
+    print(bt.get_total_bounties())
+    print(bt.show_beatmap_stats(988793))
+    print(bt.show_user_stats(osu_id))
+    print(bt.get_user_total_points(osu_id))
+    print(bt.get_user_total_passes(osu_id))
+    print(bt.get_total_points())
+    print(bt.get_beatmap_num_passes(651744))
+
+    # print(bt.show_user_stats(osu_id))
+    # bt.show_beatmap_stats(beatmap_id=651744)
 
 
     # db.pretty_print()
