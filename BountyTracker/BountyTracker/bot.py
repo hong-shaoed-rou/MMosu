@@ -6,6 +6,7 @@ import discord
 import asyncio
 from zoneinfo import ZoneInfo
 import math
+import traceback
 import db
 import datetime
 from requests.exceptions import RequestException
@@ -149,6 +150,12 @@ async def submit(
         )
         return
 
+    if osu_id == "internal_error":
+        await interaction.followup.send(
+            "An internal database error occurred."
+        )
+        return
+
     try:
         recent_scores = await asyncio.to_thread(
             scores.get_recent_score,
@@ -195,8 +202,8 @@ async def submit(
         "comp_over": "You cannot submit after the competition deadline. Better luck next time buster.",
         "incorrect_mods": "Your score does not use the required mods for the bounty, see the main sheet for mod information.",
         "wrong_map": "This beatmap is not part of the bounty pool, see the main sheet for possible bounties.",
-        "points_failed": "Could not retrieve the bounty's point value, please contact Bool to report the bug.",
-        "adding_internal_failed": "An internal error occurred while saving your score, please contact Bool to report the bug."
+        "points_failed": "Could not retrieve the bounty's point value, please contact Boolmaster Flex to report the bug.",
+        "adding_internal_failed": "An internal error occurred while saving your score, please contact Boolmaster Flex to report the bug."
     }
 
     await interaction.followup.send(
@@ -217,6 +224,12 @@ async def stats(
     if osu_id is None:
         await interaction.response.send_message(
             "This user has not linked their osu! account."
+        )
+        return
+
+    if osu_id == "internal_error":
+        await interaction.response.send_message(
+            "An internal database error occurred."
         )
         return
 
@@ -524,6 +537,33 @@ async def unlink(
     await interaction.followup.send(
         messages.get(result, "An unexpected error occurred.")
     )
+
+## For tracking errors
+@bot.tree.error
+async def on_app_command_error(
+    interaction: discord.Interaction,
+    error: discord.app_commands.AppCommandError
+):
+    traceback.print_exception(error)
+
+    if isinstance(error, discord.app_commands.MissingPermissions):
+        message = "You do not have permission to use this command."
+    else:
+        message = (
+            "An unexpected error occurred. "
+            "Please contact Boolmaster Flex to report the bug."
+        )
+
+    if interaction.response.is_done():
+        await interaction.followup.send(
+            message,
+            ephemeral=True
+        )
+    else:
+        await interaction.response.send_message(
+            message,
+            ephemeral=True
+        )
 
 if __name__ == "__main__":
     bot.run(key)
