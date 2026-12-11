@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 import math
 import db
 import datetime
+from requests.exceptions import RequestException
 from discord.ext import commands
 from osu import Client
 from dotenv import find_dotenv, load_dotenv
@@ -17,6 +18,8 @@ import display_table
 est = ZoneInfo("America/New_York")
 competition_start = datetime.datetime(2026, 12, 12, 0, 0, 0, tzinfo=est).astimezone(datetime.timezone.utc)
 competition_end = datetime.datetime(2027, 1, 11, 23, 59, 59, 999999, tzinfo=est).astimezone(datetime.timezone.utc)
+pass_god_role = 954800934708469800
+guild_id = 954795861391605770
 
 ## Grabbing Keys
 dotenv_path = find_dotenv()
@@ -28,15 +31,56 @@ key = os.environ["DISCORD_API_KEY"]
 
 ## Discord Bot Things
 intents = discord.Intents.default()
-intents.message_content = True
+intents.message_content = False
+intents.members = True
 description = "Bounty Tracker for the MMosu! Project"
 osu_client = Client.from_credentials(client_id, client_secret, redirect_url)
-bot = commands.Bot(command_prefix='!', description=description, intents=intents)
+bot = commands.Bot(command_prefix=[], description=description, intents=intents, help_command=None)
 
 ## Connect to Local Database
 users: db.UserDB = db.UserDB("bounty.db", osu_client=osu_client)
 filters: db.ScoreFilter = db.ScoreFilter("bounty.db")
 scores: db.BountyTracker = db.BountyTracker("bounty.db",osu_client=osu_client, filter=filters)
+
+## Getting Pass God Information
+def get_pass_gods():
+    guild = bot.get_guild(guild_id)
+    if guild is None: raise ValueError("Guild could not be found")
+
+    role = guild.get_role(pass_god_role)
+    if role is None: raise ValueError("Pass God role could not be found")
+
+    return {member.id for member in role.members}
+
+## Helper Functions
+def format_username(username, discord_id, pass_gods):
+    if discord_id in pass_gods:
+        return f"[PG] {username}"
+
+    return username
+
+def truncate(value, max_length):
+    if value is None:
+        return ""
+
+    if len(value) > max_length:
+        return value[:max_length - 3] + "..."
+
+    return value
+
+def parse_competition_time(value: str | None, default: datetime.datetime) -> datetime.datetime:
+
+    if value is None: return default
+
+    parsed = datetime.datetime.fromisoformat(value)
+
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(
+            tzinfo=ZoneInfo("America/New_York")
+        )
+
+    return parsed.astimezone(datetime.timezone.utc)
+
 
 @bot.event
 async def on_ready():
@@ -57,7 +101,6 @@ async def on_ready():
 async def link(interaction: discord.Interaction, osu_id: int):
     await interaction.response.defer(ephemeral=True)
 
-    ## TODO: Add username linking option (as the default, osu_id as backup)
     result = await asyncio.to_thread(
         users.add_user,
         interaction.user.id,
@@ -66,7 +109,7 @@ async def link(interaction: discord.Interaction, osu_id: int):
 
     messages = {
         "success": "Successfully linked your osu! account.",
-        "invalid": "Invalid osu! user ID.",
+        "invalid_input": "Invalid osu! user ID.",
         "restricted": "This osu! account is restricted.",
         "not_found": "This osu! account does not exist or is restricted.",
         "already_linked": "This Discord or osu! account is already linked.",
@@ -75,8 +118,16 @@ async def link(interaction: discord.Interaction, osu_id: int):
     }
 
     if result == "success":
-        username = osu_client.get_user(osu_id).username
-        await interaction.followup.send(f"Linking to {username}... " + messages[result])
+        username = users.get_username_from_osu_id(osu_id)
+
+        if username in ("invalid_input", "no_linked_user", "failed"):
+            print(f"Username retrieval failed: {username}")
+            await interaction.followup.send(messages["success"])
+            return
+
+        await interaction.followup.send(
+            f"Successfully linked to {username}, you can now submit scores with /submit"
+        )
     else:
         await interaction.followup.send(messages[result])
 
@@ -98,11 +149,19 @@ async def submit(
         )
         return
 
-    recent_scores = await asyncio.to_thread(
-        scores.get_recent_score,
-        osu_id,
-        offset
-    )
+    try:
+        recent_scores = await asyncio.to_thread(
+            scores.get_recent_score,
+            osu_id,
+            offset
+        )
+
+    except RequestException as error:
+        print(f"osu! API error: {error}")
+        await interaction.followup.send(
+            "Could not connect to the osu! API. Please try again."
+        )
+        return
 
     if (not recent_scores or (len(recent_scores) <= offset)):
         await interaction.followup.send(
@@ -136,22 +195,14 @@ async def submit(
         "comp_over": "You cannot submit after the competition deadline. Better luck next time buster.",
         "incorrect_mods": "Your score does not use the required mods for the bounty, see the main sheet for mod information.",
         "wrong_map": "This beatmap is not part of the bounty pool, see the main sheet for possible bounties.",
-        "points_failed": "Could not retrieve the bounty's point value, please contact ArmaniDilbo to report the bug.",
-        "adding_internal_failed": "An internal error occurred while saving your score, please contact ArmaniDilbo to report the bug."
+        "points_failed": "Could not retrieve the bounty's point value, please contact Bool to report the bug.",
+        "adding_internal_failed": "An internal error occurred while saving your score, please contact Bool to report the bug."
     }
 
     await interaction.followup.send(
         messages.get(status, "An unexpected error occurred.")
     )
 
-def truncate(value, max_length):
-    if value is None:
-        return ""
-
-    if len(value) > max_length:
-        return value[:max_length - 3] + "..."
-
-    return value
 
 @bot.tree.command(description="View a player's statistics")
 async def stats(
@@ -207,16 +258,24 @@ async def stats(
 async def leaderboard(
     interaction: discord.Interaction,
 ):
-    rows = scores.calculate_player_leaderboard()
+    pass_gods = get_pass_gods()
+    
+    rows = [
+        ( 
+            format_username(username, discord_id=discord_id, pass_gods=pass_gods),
+            passes,
+            points
+        )
+    for username, passes, points, discord_id 
+    in scores.calculate_player_leaderboard() 
+    ]
+
     table = display_table.DisplayTable('Bounty Leaderboard', ['Player','Passes','Points'],rows,10)
     await interaction.response.send_message(
         embed=table.create_embed(),
         view=table
         )
     return
-
-# overall beatmap stats (for each map, percentage of people collecting the bounty)
-
 
 # specific beatmap stats (getting player, acc, miss, time, and mods in the details + Beatmap Name + Hyperlink to the map + beatmap id + pass percentage by linked players)
 @bot.tree.command(description="View the current results of a specific bounty")
@@ -237,15 +296,17 @@ async def bounty_stats(
     else:
         beatmap_name = scores.get_beatmap_display_name(beatmap_id)
 
+        ## TODO: make sure the pass god formatting is added
         def format_stats(input_stats):
+            pass_gods = get_pass_gods()
             return [
                 (
-                    data[2],
+                    format_username(data[2],data[7],pass_gods),
                     f"{math.floor(data[3] * 1000) / 10:.1f}%",
                     data[4],
                     data[5][:10],
                     osu.enums.Mods(data[6]).to_readable_string()
-                        if data[6] else ""
+                        if data[6] else "",
                 )
                 for data in input_stats
             ]
@@ -274,24 +335,6 @@ async def bounty_stats(
             view=view
         )
         return
-
-        
-def parse_competition_time(
-    value: str | None,
-    default: datetime.datetime
-) -> datetime.datetime:
-
-    if value is None:
-        return default
-
-    parsed = datetime.datetime.fromisoformat(value)
-
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(
-            tzinfo=ZoneInfo("America/New_York")
-        )
-
-    return parsed.astimezone(datetime.timezone.utc)
 
 @bot.tree.command(description="Add a bounty to the competition")
 @discord.app_commands.default_permissions(administrator=True)
@@ -454,93 +497,33 @@ async def review_bounties(interaction: discord.Interaction):
         ephemeral=True
     )
 
+@bot.tree.command(description="Unlink a player from the competition")
+@discord.app_commands.default_permissions(administrator=True)
+@discord.app_commands.checks.has_permissions(administrator=True)
+async def unlink(
+    interaction: discord.Interaction,
+    member: discord.Member
+):
+    await interaction.response.defer(ephemeral=True)
 
-bot.run(key)
+    result = await asyncio.to_thread(
+        users.remove_user,
+        member.id
+    )
 
+    messages = {
+        "player_unlinked": (
+            f"Successfully unlinked {member.display_name} "
+            "and removed their submitted scores."
+        ),
+        "invalid_player": "This player is not linked.",
+        "invalid_input": "Invalid Discord ID.",
+        "internal_failed": "An internal database error occurred."
+    }
 
+    await interaction.followup.send(
+        messages.get(result, "An unexpected error occurred.")
+    )
 
-
-
-
-
-
-# @bot.command()
-# async def clear_users(ctx):
-#     success = users.clear_records()
-#     if success:
-#         await ctx.send("User database was cleared")
-#     else:
-#         await ctx.send("User database could not be cleared")
-
-# @bot.command()
-# async def clear_scores(ctx):
-#     success = scores.clear_records()
-#     if success:
-#         await ctx.send("Score database was cleared")
-#     else:
-#         await ctx.send("Score database could not be cleared")
-
-
-# @bot.command()
-# async def submit(ctx):
-#     osu_id = users.get_osu_id(ctx.author.id)
-
-#     if osu_id is None:
-#         await ctx.send("You have not linked an osu! account yet. Use `!link <osu_id>` first.")
-#         return
-
-#     recent_scores = scores.get_recent_score(osu_id)
-
-#     if not recent_scores:
-#         await ctx.send("Could not find a recent score.")
-#         return
-
-#     found_score = recent_scores[0]
-#     display_name = scores.get_beatmap_display_name(found_score)
-
-#     success = scores.add_score(found_score)
-
-#     if success:
-#         await ctx.send(
-#             f"Successfully submitted score on {display_name} worth {found_score.pp}pp!"
-#         )
-#     else:
-#         await ctx.send(
-#             f"Failed to submit score on {display_name} worth {found_score.pp}pp..."
-#         )
-
-
-# @bot.command()
-# async def display_leaderboard(ctx):
-#     leaderboard = str(scores)
-#     if len(leaderboard) == 0:
-#         await ctx.send("leaderboard is empty right now")
-#         return
-#     await ctx.send(str(scores))
-
-# @bot.command()
-# async def display_leaderboard_pp(ctx):
-#     await ctx.send(f"The leaderboard has {scores.calculate_leaderboard_pp(0.95)} currently")
-
-
-
-
-
-
-# # @bot.command()
-# # async def check_recent(ctx):
-# #     connection = sqlite3.connect("user.db")
-# #     cur = connection.cursor()
-# #     res = cur.execute(f"""
-# #     SELECT osu_id
-# #     FROM users
-# #     WHERE {ctx.author.id}=discord_id
-# #     """
-# #     )
-# #     found_osu_id = res.fetchone()[0]
-# #     print(found_osu_id)
-    
-
-# #     events = client.get_user_recent_activity(found_osu_id, limit=1)
-# #     print(events[0])
-# #     await ctx.send(str(events[0]))
+if __name__ == "__main__":
+    bot.run(key)

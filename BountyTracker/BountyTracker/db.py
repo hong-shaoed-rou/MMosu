@@ -5,8 +5,15 @@ import os
 import osu
 import datetime
 from tabulate import tabulate
+from zoneinfo import ZoneInfo
 import display_table
 from dotenv import find_dotenv, load_dotenv
+
+## Invariants
+est = ZoneInfo("America/New_York")
+competition_start = datetime.datetime(2026, 12, 12, 0, 0, 0, tzinfo=est).astimezone(datetime.timezone.utc)
+competition_end = datetime.datetime(2027, 1, 11, 23, 59, 59, 999999, tzinfo=est).astimezone(datetime.timezone.utc)
+
 
 class ScoreFilter:
     ## interface with a set of rules regarding what kinds of maps can be submitted
@@ -91,6 +98,11 @@ class ScoreFilter:
                     print(f"No bounty found for beatmap {beatmap_id}")
                     return False
 
+                cur.execute("""
+                    DELETE FROM scores
+                    WHERE beatmap_id = ?
+                """, (beatmap_id,))
+                
                 print(f"Successfully removed beatmap {beatmap_id}")
                 return True
 
@@ -151,7 +163,7 @@ class ScoreFilter:
         with sqlite3.connect(self.db_name) as connection:
             cur = connection.cursor()
             res = cur.execute("""SELECT 1 FROM filters WHERE beatmap_id = ?""",(beatmap_id,)).fetchone()
-
+            
             if res is not None:
                 conditions = cur.execute("""SELECT normed_mods, hd_pref, opens_at, closes_at FROM filters WHERE beatmap_id = ?""",(beatmap_id,)).fetchall()[0]
 
@@ -189,6 +201,7 @@ class UserDB:
 
 
         with sqlite3.connect(self.db_name) as connection:
+            connection.execute("PRAGMA journal_mode = WAL;")
             cur = connection.cursor()
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS users (
@@ -198,7 +211,64 @@ class UserDB:
                     team TEXT NOT NULL
                 );
             """)
+
+    def remove_user(self, discord_id):
+        try:
+            d_id = int(discord_id)
+
+        except (ValueError, TypeError) as error:
+            print(f"Invalid Discord ID: {error}")
+            return "invalid_input"
+
+        try:
+            with sqlite3.connect(self.db_name) as connection:
+                connection.execute("PRAGMA foreign_keys = ON;")
+                cur = connection.cursor()
+
+                cur.execute("""
+                    DELETE FROM scores
+                    WHERE user_id = (
+                        SELECT osu_id FROM users
+                        WHERE discord_id = ?
+                    );
+                """, (d_id,))
+
+                cur.execute("""
+                    DELETE FROM users WHERE discord_id = ?;
+                """, (d_id,))
+
+                if cur.rowcount == 0:
+                    return "invalid_player"
+
+            return "player_unlinked"
+
+        except sqlite3.Error as error:
+            print(f"Could not unlink user: {error}")
+            return "internal_failed"
         
+    def get_username_from_osu_id(self, osu_id:str):
+        try:            
+            o_id = int(osu_id)
+        except TypeError as error:
+            print(f" {error}: Invalid input for osu! ID. Username could not be retrieved.")
+            return "invalid_input"
+
+        try:
+            with sqlite3.connect(self.db_name) as connection:
+                cur = connection.cursor()
+                res = cur.execute("""SELECT osu_username FROM users WHERE osu_id = ?""",(o_id,)).fetchone()
+
+                if res is None:
+                    print("No linked user with that osu_id")
+                    return "no_linked_user"
+
+                return res[0]
+
+        except sqlite3.Error as error:
+                print(f"Getting username from database operation failed: {error}")
+                return "failed"
+
+            
     def add_user(self, discord_id:str, osu_id:str, team="teamless"):
         try:            
             
@@ -214,7 +284,6 @@ class UserDB:
 
             if user.is_restricted:
                 return "restricted"
-
             osu_username = user.username
 
         except HTTPError as error:
@@ -298,15 +367,13 @@ class UserDB:
                     "SELECT osu_id FROM users WHERE discord_id = ?;",
                     (int(discord_id),)
                 )
-
                 row = res.fetchone()
-
                 if row is None:
                     return None
 
                 return row[0]
             
-        except sqlite3.InternalError as error:
+        except sqlite3.Error as error:
             print(f"Could not get osu_id from discord_id: {error}")
             return "internal_error"
 
@@ -1076,7 +1143,6 @@ class BountyTracker(OsuScoreDB):
             cur = connection.cursor()
             return cur.execute("""SELECT COUNT(*) FROM scores WHERE user_id = ?""",(osu_id,)).fetchone()[0]
 
-
     def calculate_player_leaderboard(self):
         with sqlite3.connect(self.db_name) as connection:
             cur = connection.cursor()
@@ -1086,7 +1152,8 @@ class BountyTracker(OsuScoreDB):
                 SELECT
                     users.osu_username,
                     CAST(COUNT(scores.score_id) AS TEXT),
-                    COALESCE(CAST(SUM(scores.pp) AS INTEGER), 0) AS points
+                    COALESCE(CAST(SUM(scores.pp) AS INTEGER), 0) AS points,
+                    users.discord_id
                 FROM users
                 LEFT JOIN scores
                     ON users.osu_id = scores.user_id
@@ -1159,8 +1226,11 @@ class BountyTracker(OsuScoreDB):
                 accuracy,
                 miss_count,
                 submitted_at,
-                mods
+                mods,
+                users.discord_id
                 FROM scores
+                LEFT JOIN users
+                    ON users.osu_id = scores.user_id
                 WHERE beatmap_id = ?
                 ORDER BY submitted_at ASC;
             """, (beatmap_id,)).fetchall()
@@ -1169,6 +1239,205 @@ class BountyTracker(OsuScoreDB):
         with sqlite3.connect(self.db_name) as connection:
             cur = connection.cursor()
             return cur.execute("""SELECT COUNT(*) FROM scores WHERE beatmap_id = ?""",(beatmap_id,)).fetchone()[0]
+
+
+## FOR GETTING THE MAPS INTO THE BOT
+
+def add_one_point_bounties(sfdb, bt, competition_start, competition_end):
+    NM = 0
+    EZ = 1 << 1
+    HD = 1 << 3
+    HR = 1 << 4
+    DT = 1 << 6
+
+    starts_at = competition_start.isoformat(timespec="microseconds")
+    closes_at = competition_end.isoformat(timespec="microseconds")
+
+    # (beatmap_id, mods, hd_pref)
+    bounties = [
+        # NM
+        (5619911, NM, False),
+        (4880525, NM, False),
+        (5152688, NM, False),
+        (5484552, NM, False),
+        (4509874, NM, False),
+        (5831077, NM, False),
+
+        # HD
+        (5000768, HD, False),
+        (5416117, HD, False),
+        (4864408, HD, False),
+        (4076864, HD, False),
+
+        # HR
+        (2123199, HR, True),
+        (6017838, HR, True),
+        (5434369, HR, True),
+        (3569579, HR, True),
+
+        # DT
+        (3902780, DT, True),
+        (2741605, DT, True),
+        (5396892, DT, True),
+        (3699898, DT, True),
+        (6017972, DT, True),
+        (4501688, DT, True),
+
+        # EZ
+        (2721306, EZ, True),
+
+        # EZDT
+        (5409383, EZ | DT, True),
+    ]
+
+    for pool_order, (beatmap_id, mods, hd_pref) in enumerate(
+        bounties, start=1
+    ):
+        if not bt.add_beatmap_to_beatmap_metadata(beatmap_id):
+            print(f"Could not retrieve metadata for {beatmap_id}")
+            continue
+
+        sfdb.create_bounty(
+            beatmap_id=beatmap_id,
+            beatmap=bt.get_beatmap_display_name(beatmap_id),
+            hd_pref=hd_pref,
+            mods=mods,
+            start_time=starts_at,
+            end_time=closes_at,
+            points=1,
+            pool_order=pool_order
+        )
+
+def add_two_point_bounties(sfdb, bt, competition_start, competition_end):
+    NM = 0
+    EZ = 1 << 1
+    HD = 1 << 3
+    HR = 1 << 4
+    DT = 1 << 6
+
+    starts_at = competition_start.isoformat(timespec="microseconds")
+    closes_at = competition_end.isoformat(timespec="microseconds")
+
+    # (beatmap_id, mods, hd_pref)
+    bounties = [
+        # NM
+        (3826033, NM, False),
+        (5658166, NM, False),
+        (5320314, NM, False),
+        (4676798, NM, False),
+        (4791224, NM, False),
+        (2689617, NM, False),
+
+        # HD
+        (4317678, HD, False),
+        (5149781, HD, False),
+        (1023507, HD, False),
+        (3300021, HD, False),
+
+        # HR
+        (1514256, HR, True),
+        (5426154, HR, True),
+        (5856023, HR, True),
+        (441740, HR, True),
+
+        # DT
+        (5848202, DT, True),
+        (3880952, DT, True),
+        (4155780, DT, True),
+        (4924155, DT, True),
+        (246397, DT, True),
+        (4151066, DT, True),
+
+        # EZ
+        (4417369, EZ, True),
+
+        # EZDT
+        (4995025, EZ | DT, True),
+    ]
+
+    for pool_order, (beatmap_id, mods, hd_pref) in enumerate(
+        bounties, start=1
+    ):
+        if not bt.add_beatmap_to_beatmap_metadata(beatmap_id):
+            print(f"Could not retrieve metadata for {beatmap_id}")
+            continue
+
+        sfdb.create_bounty(
+            beatmap_id=beatmap_id,
+            beatmap=bt.get_beatmap_display_name(beatmap_id),
+            hd_pref=hd_pref,
+            mods=mods,
+            start_time=starts_at,
+            end_time=closes_at,
+            points=2,
+            pool_order=pool_order
+        )
+
+def add_three_point_bounties(sfdb, bt, competition_start, competition_end):
+    NM = 0
+    EZ = 1 << 1
+    HD = 1 << 3
+    HR = 1 << 4
+    DT = 1 << 6
+
+    starts_at = competition_start.isoformat(timespec="microseconds")
+    closes_at = competition_end.isoformat(timespec="microseconds")
+
+    # (beatmap_id, mods, hd_pref)
+    bounties = [
+        # NM
+        (5813234, NM, False),
+        (5108089, NM, False),
+        (4662226, NM, False),
+        (2244108, NM, False),
+        (4634524, NM, False),
+        (5002945, NM, False),
+
+        # HD
+        (3640197, HD, False),
+        (2795499, HD, False),
+        (3768762, HD, False),
+        (5658494, HD, False),
+
+        # HR
+        (5642488, HR, True),
+        (5595372, HR, True),
+        (4613647, HR, True),
+        (4402935, HR, True),
+
+        # DT
+        (2049247, DT, True),
+        (144026, DT, True),
+        (107434, DT, True),
+        (2348896, DT, True),
+        (4989677, DT, True),
+        (4763983, DT, True),
+
+        # EZ
+        (4839341, EZ, True),
+
+        # EZDT
+        (5245966, EZ | DT, True),
+    ]
+
+    for pool_order, (beatmap_id, mods, hd_pref) in enumerate(
+        bounties, start=1
+    ):
+        if not bt.add_beatmap_to_beatmap_metadata(beatmap_id):
+            print(f"Could not retrieve metadata for {beatmap_id}")
+            continue
+
+        sfdb.create_bounty(
+            beatmap_id=beatmap_id,
+            beatmap=bt.get_beatmap_display_name(beatmap_id),
+            hd_pref=hd_pref,
+            mods=mods,
+            start_time=starts_at,
+            end_time=closes_at,
+            points=3,
+            pool_order=pool_order
+        )
+
 
 if __name__ == "__main__":
     dotenv_path = find_dotenv()
@@ -1187,38 +1456,16 @@ if __name__ == "__main__":
     sfdb = ScoreFilter("bounty.db")
     bt = BountyTracker("bounty.db", osu_client, sfdb)
 
-    dt = 1 << 6
-    starts_at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds")
-    closes_at = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=1)).isoformat(timespec="microseconds")
+    print(bt.show_beatmap_stats(5619911))
 
-    sfdb.create_bounty(651744, bt.get_beatmap_display_name(651744), True, dt, starts_at, closes_at, 3,1)
-    sfdb.remove_bounty(651744)
-    sfdb.create_bounty(651744, bt.get_beatmap_display_name(651744), True, dt, starts_at, closes_at, 3,1)
-    sfdb.create_bounty(988793, bt.get_beatmap_display_name(988793), True, dt, starts_at, closes_at, 2,1)
+    add_one_point_bounties(sfdb, bt, competition_start, competition_end)
+    add_two_point_bounties(sfdb, bt, competition_start, competition_end)
+    add_three_point_bounties(sfdb, bt, competition_start, competition_end)
 
-    osu_id = 11955716
+    
 
-    top_scores = osu_client.get_user_scores(
-                osu_id,
-                osu.UserScoreType.BEST,
-                limit=2,
-                mode='osu'
-            )
 
-    print(top_scores[1])
-    sub_time = datetime.datetime.now(datetime.timezone.utc)
-
-    sfdb.check_score(top_scores[1],sub_time)
-    bt.submit_score(top_scores[1])
-    res = bt.calculate_player_leaderboard()
-    test_dt = display_table.DisplayTable('Bounty Leaderboard', ['Player','Num of Passes','Total Points'],res,10)
-    print(bt.get_total_bounties())
-    print(bt.show_beatmap_stats(988793))
-    print(bt.show_user_stats(osu_id))
-    print(bt.get_user_total_points(osu_id))
-    print(bt.get_user_total_passes(osu_id))
-    print(bt.get_total_points())
-    print(bt.get_beatmap_num_passes(651744))
+    
 
     # print(bt.show_user_stats(osu_id))
     # bt.show_beatmap_stats(beatmap_id=651744)

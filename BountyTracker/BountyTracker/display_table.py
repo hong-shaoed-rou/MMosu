@@ -49,7 +49,7 @@ class DisplayTable(discord.ui.View):
         embed = discord.Embed(
             title=self.title,
             description=description,
-            color=discord.Color.blurple()
+            color=discord.Color.from_str("#0059f1")
         )
 
         footer = f"Page {self.current_page + 1}/{self.total_pages}"
@@ -148,7 +148,7 @@ class DisplayBounty(DisplayTable):
         embed = discord.Embed(
             title=self.title,
             description=f"```\n{table}\n```",
-            color=discord.Color.blurple()
+            color=discord.Color.from_str("#0059f1")
         )
 
         embed.set_footer(
